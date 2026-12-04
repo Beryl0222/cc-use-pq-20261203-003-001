@@ -12,6 +12,11 @@ import {readRules} from '../src/fit/calibrate.js';
 import {continueFit,persistFit,resumeFrom} from '../src/storage/training.js';
 import {saveRun,reproduce} from '../src/storage/runs.js';
 import {attributable,readAttribution} from '../src/sensors/localization.js';
+import {crossDemoDocument,eastLaterDriver} from '../src/cross/demo.js';
+import {readCrossSpec} from '../src/cross/contract.js';
+import {createBookFromSpec} from '../src/cross/book.js';
+import {saveCross,replayCrossFile,readCross} from '../src/cross/artifact.js';
+import {backpropagateFromStations} from '../src/cross/adjoint.js';
 
 const task=scenario(synthetic(7,5,12));
 const initial=forecast({...task,options:{...task.options,strategy:'full'}});
@@ -47,9 +52,37 @@ try {
   const comparison=compare(task,second.stages[1].controls);
   assert.ok(comparison.after<comparison.before);
   assert.ok(comparison.baselineBalance.valid&&comparison.testBalance.valid);
+
+  // 跨区算子：两侧异网格/异时钟的三相态交接、待核追查、幂等、新驱动复算与梯度回传。
+  const crossBook=createBookFromSpec(readCrossSpec(crossDemoDocument()));
+  const crossSystem=crossBook.systemLedger();
+  assert.ok(crossSystem.valid);
+  assert.equal(crossSystem.dispatched,28);
+  assert.equal(crossSystem.delivered,20);
+  assert.equal(crossSystem.staged,8);
+  assert.equal(crossBook.ingestDispatch({id:'we-001',link:'pass-we',step:0,
+    items:[{cell:2,mass:[10,4,0]}]}).duplicate,true);
+  const crossArtifact=join(pad,'cross-handover.json');
+  const crossDigest=await saveCross(crossArtifact,crossBook);
+  const crossReplay=await replayCrossFile(crossArtifact);
+  assert.ok(crossReplay.consistent&&crossReplay.digest===crossDigest);
+  const restoredCross=await readCross(crossArtifact);
+  assert.ok(restoredCross.book.systemLedger().valid);
+  assert.ok(restoredCross.book.staged().some(r=>r.reason==='no-receiver-window'));
+  crossBook.registerDriver('east',eastLaterDriver());
+  const realigned=crossBook.realignDomain('east');
+  assert.equal(realigned.length,1);
+  assert.ok(crossBook.replay().consistent);
+  const crossGrad=backpropagateFromStations(crossBook,realigned[0]!.id,'east',
+    {stations:crossDemoDocument().stations,residuals:[1.25]});
+  assert.ok(crossGrad.innerProductError<1e-10);
+
   console.log(JSON.stringify({mass:'conserved',stations:tight.match.scored,
     budget:tight.budget.peak,gradient:'matched',source:'reconstructed',
-    calibration:comparison.after,steps:second.stages[1].steps.length,artifact:'replayed'}));
+    calibration:comparison.after,steps:second.stages[1].steps.length,artifact:'replayed',
+    cross:{dispatched:crossSystem.dispatched,delivered:crossSystem.delivered,pending:crossSystem.staged,
+      replayed:crossReplay.consistent,realigned:realigned[0]!.id,
+      adjointError:crossGrad.innerProductError}}));
 } finally {
   await rm(pad,{recursive:true,force:true});
 }

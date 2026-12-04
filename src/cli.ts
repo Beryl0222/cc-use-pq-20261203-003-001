@@ -23,6 +23,11 @@ import { readRules } from './fit/calibrate.js';
 import { continueFit,persistFit,resumeFrom } from './storage/training.js';
 import { canonical,parseFile,writeFile } from './storage/files.js';
 import { brief,output,reproduce,saveRun } from './storage/runs.js';
+import { readCrossSpec } from './cross/contract.js';
+import { createBookFromSpec } from './cross/book.js';
+import { saveCross,replayCrossFile,readCross } from './cross/artifact.js';
+import { crossDemoDocument } from './cross/demo.js';
+import { backpropagateFromStations } from './cross/adjoint.js';
 
 const operators={
   async batch(args:string[]) {
@@ -157,6 +162,46 @@ const operators={
     await writeFile(args[1],output);
     return {file:args[1],areaCells:mesh.size,total:total(found.mass)};
   },
+  async 'cross-demo'(args:string[]) {
+    count(args,1);
+    const data=crossDemoDocument();
+    await writeFile(args[0],data);
+    return {file:args[0],kind:'山口跨区交接演示',domains:data.domains.length,links:data.links.length,
+      dispatches:data.dispatches.length};
+  },
+  async cross(args:string[]) {
+    count(args,2);
+    const spec=readCrossSpec(await parseFile(args[0]));
+    const book=createBookFromSpec(spec);
+    const digest=await saveCross(args[1],book);
+    const system=book.systemLedger();
+    return {file:args[1],digest,memory:book.memory,budget:book.budgetReport(),
+      ledger:book.ledger().map(r=>({link:r.link,from:r.from,to:r.to,dispatches:r.dispatches,
+        phases:r.phases,dispatched:r.dispatched,delivered:r.delivered,pending:r.pending,
+        valid:r.valid})),
+      system,staging:book.staging(),
+      staged:book.staged().map(r=>({dispatch:r.dispatch,link:r.link,cell:r.cell,
+        reason:r.reason,fraction:r.fraction,mass:r.mass})),
+      periods:book.periods().length};
+  },
+  async 'cross-replay'(args:string[]) {
+    count(args,1);
+    return replayCrossFile(args[0]);
+  },
+  async 'cross-grad'(args:string[]) {
+    count(args,2);
+    const {book}=await readCross(args[0]);
+    const request=object(await parseFile(args[1]),['settlement','domain','stations'],
+      ['residuals','multipliers']);
+    const result=backpropagateFromStations(book,String(request.settlement),String(request.domain),{
+      stations:request.stations,
+      residuals:Array.isArray(request.residuals)?request.residuals.map(Number):undefined,
+      multipliers:Array.isArray(request.multipliers)?request.multipliers.map(Number):undefined,
+    });
+    return {settlement:result.settlement,innerProductError:result.innerProductError,
+      forwardDot:result.forwardDot,pullbackDot:result.pullbackDot,
+      byDispatch:Object.fromEntries(Object.entries(result.byDispatch).map(([k,v])=>[k,[...v]]))};
+  },
 };
 function count(args:string[],low:number,high=low) {
   need(args.length>=low&&args.length<=high,'参数数量不符，可用 help 查阅');
@@ -185,6 +230,10 @@ export async function main(argv:string[]) {
         'ensemble INPUT REQUEST                  多个参数成员及成对比较',
         'assess INPUT REQUEST                    独立观测差异统计',
         'mosaic INPUT OUTPUT                     整合观测网格',
+        'cross-demo OUTPUT                       生成山口两侧跨区交接演示规程',
+        'cross INPUT OUTPUT                      登记相接边并对齐跨区三相态交接，封存制品',
+        'cross-replay ARTIFACT                   校验跨区制品指纹并按当时输入重算',
+        'cross-grad ARTIFACT REQUEST             接收站点误差沿确认相态时段回传发送侧',
       ].join('\n'));
       return 0;
     }
